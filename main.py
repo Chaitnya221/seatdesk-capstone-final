@@ -7,13 +7,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from db import get_db
-from algo import merge_sorted,cosine_similarity
-from llm_client import extract_trip_query
-from models import Booking, Ledger, Route, Trip, User 
-from schemas import BookingCreate, StatusUpdate, UserLogin, UserRegister, AISearchRequest
 from advisories import ADVISORIES
+from algo import cosine_similarity, merge_sorted
+from db import get_db
+from llm_client import extract_trip_query
 from mock_llm import mock_embed
+from models import Booking, Ledger, Route, Trip, User
+from schemas import AISearchRequest, BookingCreate, StatusUpdate, UserLogin, UserRegister
 from security import (
     create_access_token,
     get_current_user,
@@ -28,17 +28,15 @@ logger = logging.getLogger("seatdesk")
 
 app = FastAPI(title="SeatDesk API")
 
-# 1. CORS: allow exact origin http://localhost:5500
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5500","http://127.0.0.1:5500"],
+    allow_origins=["http://localhost:5500", "http://127.0.0.1:5500"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# 2. Timing + logging middleware
 @app.middleware("http")
 async def add_process_time_header(request: Request, call_next):
     start = time.perf_counter()
@@ -105,12 +103,19 @@ def log_notification(booking_id: int) -> None:
         f.write(f"booking {booking_id}: held at {DESK_NOW}\n")
 
 
-# --- Auth Endpoints ---
+# --- All 16 Endpoints ---
 
+# 1. GET /health
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+# 2. POST /auth/register
 @app.post("/auth/register", status_code=201)
 def register(body: UserRegister, db: Session = Depends(get_db)):
     if db.query(User).filter(User.email == body.email).first():
-        raise HTTPException(status_code=409, detail="Email already registered")
+        raise HTTPException(status_code=400, detail="Email already registered")
 
     user = User(
         email=body.email,
@@ -126,15 +131,10 @@ def register(body: UserRegister, db: Session = Depends(get_db)):
     return {
         "access_token": token,
         "token_type": "bearer",
-        "user": {
-            "id": user.id,
-            "email": user.email,
-            "full_name": user.full_name,
-            "role": user.role,
-        },
     }
 
 
+# 3. POST /auth/login
 @app.post("/auth/login")
 def login(body: UserLogin, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == body.email).first()
@@ -145,15 +145,10 @@ def login(body: UserLogin, db: Session = Depends(get_db)):
     return {
         "access_token": token,
         "token_type": "bearer",
-        "user": {
-            "id": user.id,
-            "email": user.email,
-            "full_name": user.full_name,
-            "role": user.role,
-        },
     }
 
 
+# 4. GET /auth/me
 @app.get("/auth/me")
 def me(user: User = Depends(get_current_user)):
     return {
@@ -164,8 +159,7 @@ def me(user: User = Depends(get_current_user)):
     }
 
 
-# --- Trips Endpoints ---
-
+# 5. GET /trips
 @app.get("/trips")
 def list_trips(
     origin: str | None = None,
@@ -203,6 +197,7 @@ def list_trips(
     }
 
 
+# 6. GET /trips/{trip_id}
 @app.get("/trips/{trip_id}")
 def get_trip(trip_id: int, db: Session = Depends(get_db)):
     trip = db.get(Trip, trip_id)
@@ -210,8 +205,8 @@ def get_trip(trip_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Unknown trip")
     return serialize_trip(db, trip)
 
-# --- Booking & Lifecycle Endpoints ---
 
+# 7. POST /bookings
 @app.post("/bookings", status_code=201)
 def create_booking(
     body: BookingCreate,
@@ -248,6 +243,7 @@ def create_booking(
     return serialize_booking(booking)
 
 
+# 8. GET /bookings
 @app.get("/bookings")
 def list_bookings(
     status: str | None = None,
@@ -278,6 +274,7 @@ def list_bookings(
     }
 
 
+# 9. POST /bookings/{booking_id}/pay
 @app.post("/bookings/{booking_id}/pay")
 def pay_booking(
     booking_id: int,
@@ -305,6 +302,7 @@ def pay_booking(
     return serialize_booking(booking)
 
 
+# 10. PATCH /bookings/{booking_id}/status
 @app.patch("/bookings/{booking_id}/status")
 def update_booking_status(
     booking_id: int,
@@ -333,6 +331,7 @@ def update_booking_status(
     return serialize_booking(booking)
 
 
+# 11. POST /bookings/{booking_id}/cancel
 @app.post("/bookings/{booking_id}/cancel")
 def cancel_booking(
     booking_id: int,
@@ -345,7 +344,7 @@ def cancel_booking(
     if booking.passenger_id != user.id:
         raise HTTPException(status_code=403, detail="Not your booking")
     if booking.status not in ("held", "confirmed"):
-        raise HTTPException(status_code=409, detail="Booking cannot be cancelled")
+        raise HTTPException(status_code=400, detail="Booking is not cancellable")
 
     refund_inr = 0
     if booking.status == "confirmed":
@@ -378,7 +377,102 @@ def cancel_booking(
     }
 
 
-# 3. POST /ai/search (Part C)
+# 12. GET /operator/summary
+@app.get("/operator/summary")
+def operator_summary(
+    user: User = Depends(require_role("operator")),
+    db: Session = Depends(get_db),
+):
+    total_charges = (
+        db.query(func.coalesce(func.sum(Ledger.amount_inr), 0))
+        .filter(Ledger.entry_type == "charge")
+        .scalar()
+    )
+    total_refunds = (
+        db.query(func.coalesce(func.sum(Ledger.amount_inr), 0))
+        .filter(Ledger.entry_type == "refund")
+        .scalar()
+    )
+    cutoff = (datetime.strptime(DESK_NOW, FMT) - timedelta(minutes=30)).strftime(FMT)
+    stale_holds = (
+        db.query(func.count(Booking.id))
+        .filter(Booking.status == "held", Booking.created_at < cutoff)
+        .scalar()
+    )
+    by_status = {
+        st: db.query(func.count(Booking.id)).filter(Booking.status == st).scalar()
+        for st in ("held", "confirmed", "boarded", "completed", "cancelled")
+    }
+    return {
+        "desk_now": DESK_NOW,
+        "gross_revenue_inr": int(total_charges),
+        "total_refunds_inr": int(total_refunds),
+        "net_revenue_inr": int(total_charges) - int(total_refunds),
+        "stale_holds": int(stale_holds),
+        "bookings_by_status": by_status,
+    }
+
+
+# 13. POST /operator/release-stale-holds
+@app.post("/operator/release-stale-holds")
+def release_stale_holds(
+    user: User = Depends(require_role("operator")),
+    db: Session = Depends(get_db),
+):
+    cutoff = (datetime.strptime(DESK_NOW, FMT) - timedelta(minutes=30)).strftime(FMT)
+    stale = (
+        db.query(Booking)
+        .filter(Booking.status == "held", Booking.created_at < cutoff)
+        .order_by(Booking.id.asc())
+        .all()
+    )
+    released_ids = []
+    for b in stale:
+        b.status = "cancelled"
+        released_ids.append(b.id)
+    db.commit()
+    return {"released": len(released_ids), "booking_ids": released_ids}
+
+
+# 14. GET /routes/{route_id}/timetable (Part C)
+@app.get("/routes/{route_id}/timetable")
+def route_timetable(
+    route_id: int,
+    operator_a: str = Query(..., min_length=1),
+    operator_b: str = Query(..., min_length=1),
+    db: Session = Depends(get_db),
+):
+    route = db.get(Route, route_id)
+    if not route:
+        raise HTTPException(status_code=404, detail="Unknown route")
+
+    trips_a = (
+        db.query(Trip)
+        .filter(
+            Trip.route_id == route_id,
+            Trip.departure_at >= DESK_NOW,
+            func.lower(Trip.operator) == operator_a.strip().lower(),
+        )
+        .order_by(Trip.departure_at.asc(), Trip.id.asc())
+        .all()
+    )
+    trips_b = (
+        db.query(Trip)
+        .filter(
+            Trip.route_id == route_id,
+            Trip.departure_at >= DESK_NOW,
+            func.lower(Trip.operator) == operator_b.strip().lower(),
+        )
+        .order_by(Trip.departure_at.asc(), Trip.id.asc())
+        .all()
+    )
+
+    list_a = [serialize_trip(db, t) for t in trips_a]
+    list_b = [serialize_trip(db, t) for t in trips_b]
+    return merge_sorted(list_a, list_b, key=lambda x: (x["departure_at"], x["id"]))
+
+
+# 15. POST /ai/search (Part C)
 @app.post("/ai/search")
 def ai_search(payload: AISearchRequest, db: Session = Depends(get_db)):
     try:
@@ -407,6 +501,7 @@ def ai_search(payload: AISearchRequest, db: Session = Depends(get_db)):
     }
 
 
+# 16. GET /advisories/search (Part C)
 @app.get("/advisories/search")
 def search_advisories(
     q: str = Query(..., min_length=3),
