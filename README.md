@@ -20,6 +20,16 @@ SeatDesk is a secure intercity bus seat-booking desk with SQLAlchemy inventory, 
 7. **Serve the browser client:**
    * In a second terminal inside `web/`, run `python -m http.server 5500` and open `http://localhost:5500` in the browser.
 
+
+## Demo Login Credentials
+
+| Role | Email | Password |
+| :--- | :--- | :--- |
+| Passenger | `aarav@mail.test` | `SeatDesk@2026` |
+| Conductor | `conductor.one@seatdesk.test` | `SeatDesk@2026` |
+| Operator | `ops.manager@seatdesk.test` | `SeatDesk@2026` |
+
+
 ## Configuration
 
 * `DATABASE_URL`: Defaults to `sqlite:///./seatdesk.db` for local zero-setup SQLite storage. Can be switched to a hosted PostgreSQL database (`postgresql+psycopg://...`) by updating `.env`.
